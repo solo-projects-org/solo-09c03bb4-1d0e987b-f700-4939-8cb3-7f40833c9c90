@@ -78,6 +78,30 @@ CREATE TABLE IF NOT EXISTS judgments (
 
 CREATE INDEX IF NOT EXISTS idx_judgments_batch_version
     ON judgments(batch_id, version);
+
+-- 整批互证核查记录：每次 POST /cross-checks 生成一行，核查结果整份
+-- （result_json，含所据版号还原出的全部轮次与逐轮取值集合）不可变保存；
+-- 同一版号可多次核查，取回时取该版最新一条；核查失败不写入，旧记录保留。
+CREATE TABLE IF NOT EXISTS cross_checks (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES batches(id) ON DELETE CASCADE,
+    based_version INTEGER NOT NULL CHECK (based_version >= 1),
+    based_version_created_at TEXT NOT NULL DEFAULT '',
+    engine TEXT NOT NULL DEFAULT 'shared_mask_sweep_leave_one_out_v2',
+    meter_count INTEGER NOT NULL,
+    round_count INTEGER NOT NULL,
+    feasible_solution_count INTEGER NOT NULL DEFAULT 0,
+    passed_round_count INTEGER NOT NULL DEFAULT 0,
+    needs_check_round_count INTEGER NOT NULL DEFAULT 0,
+    result_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'completed' CHECK (status IN ('completed', 'failed')),
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_cross_checks_batch_version
+    ON cross_checks(batch_id, based_version, created_at);
 """
 
 

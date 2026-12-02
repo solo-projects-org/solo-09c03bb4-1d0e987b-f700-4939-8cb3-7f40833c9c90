@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated
+from typing import Annotated, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -74,3 +74,14 @@ class RoundReportIn(BaseModel):
                 f"{self.non_response_count} > {len(self.connected_meter_ids)}"
             )
         return self
+
+
+class CrossCheckRequest(BaseModel):
+    """整批核查请求；version 省略时取核查开始瞬间批次的生效判定版。"""
+
+    version: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="判定版号；按该版还原当时的全部有效轮次后核查。"
+        "省略则取核查开始时 batches.current_version 指向的生效版。",
+    )

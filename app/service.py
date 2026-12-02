@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional, Sequence
 
-from . import config, solver
+from . import config, crosscheck, solver
 from .db import connect, init_db  # noqa: F401  (init_db 供 main 启动调用)
 
 
@@ -54,6 +54,15 @@ class InfeasibleSubmission(ServiceError):
 
 class PublishConflict(ServiceError):
     """多次乐观重试后仍与并发提交冲突。"""
+
+
+class CrossCheckNotFound(ServiceError):
+    """指定版号存在，但该版尚未保存过整批核查结果。"""
+
+    def __init__(self, message: str, *, detail: Optional[dict[str, Any]] = None):
+        super().__init__(message)
+        self.message = message
+        self.detail = detail or {"code": "CROSS_CHECK_NOT_FOUND", "message": message}
 
 
 # --------------------------------------------------------------------------- #
@@ -890,3 +899,352 @@ def delete_round(
             conn.close()
 
     raise PublishConflict("同批并发提交持续冲突，请稍后重试")
+
+
+# --------------------------------------------------------------------------- #
+# 整批互证核查（leave-one-out 轮次计数独立性）
+# --------------------------------------------------------------------------- #
+
+
+def _new_cross_check_id() -> str:
+    return "cc_" + uuid.uuid4().hex[:16]
+
+
+def _now_precise() -> str:
+    """核查记录时间戳用微秒精度，保证同一秒内多次核查也能按时间排序。"""
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def reconstruct_rounds_at_version(
+    conn: sqlite3.Connection, batch_id: str, version: int
+) -> tuple[sqlite3.Row, list[dict[str, Any]]]:
+    """按判定版号还原该版生效的全部轮次报告。
+
+    判定快照只保存每只表的判定，不保存轮次；轮次的完整载荷都在
+    ``round_report_history`` 流水里，且每条流水带有它所发布的判定版本号。
+    因此重放 ``version <= V`` 的流水（按自增 id 顺序）：
+
+    * ``added`` / ``replaced`` -> 以该载荷 upsert 对应轮号；
+    * ``deleted`` -> 移除该轮号。
+
+    重算（recompute）只发布新版本、不改变轮次，自然不产生流水。
+    v1（建批）时没有任何 ``version <= 1`` 的流水，还原为空轮次。
+    """
+    version_row = conn.execute(
+        "SELECT * FROM judgment_versions WHERE batch_id = ? AND version = ?",
+        (batch_id, version),
+    ).fetchone()
+    if version_row is None:
+        raise NotFoundError(
+            f"判定版本不存在: batch={batch_id} version={version}"
+        )
+
+    history_rows = conn.execute(
+        """
+        SELECT round_no, connected_meter_ids, non_response_count, note, action
+          FROM round_report_history
+         WHERE batch_id = ? AND version <= ?
+         ORDER BY id ASC
+        """,
+        (batch_id, version),
+    ).fetchall()
+
+    restored: dict[int, dict[str, Any]] = {}
+    for hist in history_rows:
+        round_no = hist["round_no"]
+        if hist["action"] == "deleted":
+            restored.pop(round_no, None)
+        else:
+            restored[round_no] = {
+                "round_no": round_no,
+                "connected_meter_ids": json.loads(hist["connected_meter_ids"]),
+                "non_response_count": hist["non_response_count"],
+                "note": hist["note"] or "",
+            }
+    rounds = [restored[round_no] for round_no in sorted(restored)]
+    return version_row, rounds
+
+
+def _cross_check_meta(row: sqlite3.Row, current_version: int) -> dict[str, Any]:
+    return {
+        "check_id": row["id"],
+        "based_version": row["based_version"],
+        "based_version_is_current": row["based_version"] == current_version,
+        "based_version_created_at": row["based_version_created_at"],
+        "engine": row["engine"],
+        "meter_count": row["meter_count"],
+        "round_count": row["round_count"],
+        "feasible_solution_count": row["feasible_solution_count"],
+        "mutual_verified_count": row["passed_round_count"],
+        "needs_base_sheet_count": row["needs_check_round_count"],
+        "status": row["status"],
+        "error": row["error"],
+        "created_at": row["created_at"],
+        "finished_at": row["finished_at"],
+    }
+
+
+def create_cross_check(
+    batch_id: str,
+    version: Optional[int] = None,
+    *,
+    db_path: Optional[str] = None,
+) -> dict[str, Any]:
+    """对整批做一次互证核查并把整份结果按所据版号保存。
+
+    * ``version`` 省略时，以**核查开始瞬间** ``batches.current_version``
+      指向的生效版为准（开始后同批补报/换报/删报仍可生效，不影响本次
+      已冻结的还原报告与保存的所据版号）；
+    * 指定 ``version`` 时按该历史版还原报告；
+    * 核查计算在事务/写锁之外完成，复用一次共享位掩码枚举
+      （``crosscheck.cross_verify``），不逐轮全枚举；
+    * 结果文档整份写入 ``cross_checks``（只追加新记录，不覆盖旧记录）；
+      计算或保存失败时不产生新记录，原有核查记录原样保留。
+    """
+    path = db_path or str(config.DB_PATH)
+    if version is not None and (
+        isinstance(version, bool) or not isinstance(version, int) or version < 1
+    ):
+        raise RequestValidationError("version 必须是正整数")
+
+    # 1) 核查开始：读取批次与生效版指针，确定所据版并还原该版轮次。
+    #    只读连接在读到还原结果后立即关闭，CPU 核查期间不持有任何锁。
+    conn = connect(path)
+    try:
+        batch_row = _get_batch_row(conn, batch_id)
+        if batch_row is None:
+            raise NotFoundError(f"批次不存在: {batch_id}")
+        batch = _batch_dict(batch_row)
+        start_version = batch["current_version"]
+        based_version = int(version) if version is not None else start_version
+        version_row, rounds = reconstruct_rounds_at_version(
+            conn, batch_id, based_version
+        )
+    finally:
+        conn.close()
+
+    started_at = _now_precise()
+
+    # 2) 复用求解工作的单次共享枚举完成全部轮的 leave-one-out 分析。
+    #    此处不触碰数据库；核查期间同批轮次的补报/换报/删报可正常提交。
+    result = crosscheck.cross_verify(batch["meter_ids"], rounds)
+
+    finished_at = _now_precise()
+    check_id = _new_cross_check_id()
+
+    document: dict[str, Any] = {
+        "check_id": check_id,
+        "batch_id": batch_id,
+        "batch_name": batch["name"],
+        "based_version": based_version,
+        "version_source": (
+            "requested" if version is not None else "current_at_check_start"
+        ),
+        "requested_version": int(version) if version is not None else None,
+        "start_current_version": start_version,
+        "based_version_is_current_at_start": based_version == start_version,
+        "based_version_trigger": version_row["trigger"],
+        "based_version_trigger_round_no": version_row["trigger_round_no"],
+        "based_version_created_at": version_row["created_at"],
+        "stored_solution_count": version_row["solution_count"],
+        "reconstruction_matches_snapshot": (
+            result.feasible_solution_count == version_row["solution_count"]
+        ),
+        "check_started_at": started_at,
+        "check_finished_at": finished_at,
+        "engine": result.engine,
+        "meter_ids": result.meter_ids,
+        "meter_count": len(result.meter_ids),
+        "round_count": len(result.rounds),
+        "states_scanned": result.states_scanned,
+        "feasible_solution_count": result.feasible_solution_count,
+        "elapsed_ms": result.elapsed_ms,
+        "summary": result.summary(),
+        "passed_round_numbers": result.passed_round_numbers,
+        "needs_base_sheet_round_numbers": result.needs_check_round_numbers,
+        "rounds": [item.to_dict() for item in result.rounds],
+        "saved_at": finished_at,
+    }
+    result_json = json.dumps(document, ensure_ascii=False)
+
+    # 3) 整份结果作为一行追加保存；任何失败都回滚，旧核查记录不受影响。
+    conn = connect(path)
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute(
+                """
+                INSERT INTO cross_checks
+                    (id, batch_id, based_version, based_version_created_at, engine,
+                     meter_count, round_count, feasible_solution_count,
+                     passed_round_count, needs_check_round_count,
+                     result_json, status, error, created_at, finished_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'completed', '', ?, ?)
+                """,
+                (
+                    check_id,
+                    batch_id,
+                    based_version,
+                    version_row["created_at"],
+                    result.engine,
+                    len(result.meter_ids),
+                    len(result.rounds),
+                    result.feasible_solution_count,
+                    len(result.passed_round_numbers),
+                    len(result.needs_check_round_numbers),
+                    result_json,
+                    started_at,
+                    finished_at,
+                ),
+            )
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.close()
+
+    return get_cross_check(batch_id, check_id, db_path=path)
+
+
+def list_cross_checks(
+    batch_id: str, *, db_path: Optional[str] = None
+) -> dict[str, Any]:
+    """列出本批全部核查记录（元数据，不含整份结果），按保存时间倒序。"""
+    path = db_path or str(config.DB_PATH)
+    conn = connect(path)
+    try:
+        batch_row = _get_batch_row(conn, batch_id)
+        if batch_row is None:
+            raise NotFoundError(f"批次不存在: {batch_id}")
+        current_version = batch_row["current_version"]
+        rows = conn.execute(
+            "SELECT * FROM cross_checks WHERE batch_id = ? ORDER BY rowid DESC",
+            (batch_id,),
+        ).fetchall()
+        return {
+            "batch_id": batch_id,
+            "current_version": current_version,
+            "records": [_cross_check_meta(row, current_version) for row in rows],
+        }
+    finally:
+        conn.close()
+
+
+def get_cross_check(
+    batch_id: str, check_id: str, *, db_path: Optional[str] = None
+) -> dict[str, Any]:
+    """按核查记录 id 取回整份核查结果。"""
+    path = db_path or str(config.DB_PATH)
+    conn = connect(path)
+    try:
+        if _get_batch_row(conn, batch_id) is None:
+            raise NotFoundError(f"批次不存在: {batch_id}")
+        row = conn.execute(
+            "SELECT result_json FROM cross_checks WHERE batch_id = ? AND id = ?",
+            (batch_id, check_id),
+        ).fetchone()
+        if row is None:
+            raise CrossCheckNotFound(
+                f"整批核查记录不存在: batch={batch_id} check_id={check_id}",
+                detail={
+                    "code": "CROSS_CHECK_NOT_FOUND",
+                    "message": f"整批核查记录不存在: {check_id}",
+                    "batch_id": batch_id,
+                    "check_id": check_id,
+                },
+            )
+        return json.loads(row["result_json"])
+    finally:
+        conn.close()
+
+
+def get_cross_check_for_version(
+    batch_id: str, version: int, *, db_path: Optional[str] = None
+) -> dict[str, Any]:
+    """按所据判定版号回查该版最新一份整批核查结果。
+
+    版号本身不存在 -> 404 NOT_FOUND；版号存在但从未核查 ->
+    404 CROSS_CHECK_NOT_FOUND，并在消息中明示该如何发起核查。
+    """
+    path = db_path or str(config.DB_PATH)
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        raise RequestValidationError("version 必须是正整数")
+
+    conn = connect(path)
+    try:
+        batch_row = _get_batch_row(conn, batch_id)
+        if batch_row is None:
+            raise NotFoundError(f"批次不存在: {batch_id}")
+        current_version = batch_row["current_version"]
+
+        version_row = conn.execute(
+            "SELECT version, trigger FROM judgment_versions "
+            "WHERE batch_id = ? AND version = ?",
+            (batch_id, version),
+        ).fetchone()
+        if version_row is None:
+            raise NotFoundError(
+                f"判定版本不存在: batch={batch_id} version={version}"
+            )
+
+        row = conn.execute(
+            """
+            SELECT result_json FROM cross_checks
+             WHERE batch_id = ? AND based_version = ? AND status = 'completed'
+             ORDER BY rowid DESC LIMIT 1
+            """,
+            (batch_id, version),
+        ).fetchone()
+        if row is None:
+            if version == current_version:
+                message = (
+                    f"批次 {batch_id} 当前生效判定版为 v{current_version}，"
+                    "该版尚未做整批互证核查。请调用 "
+                    f"POST /api/batches/{batch_id}/cross-checks（省略 version "
+                    f"即核查生效版 v{current_version}）；已核查的旧版可通过 "
+                    f"GET /api/batches/{batch_id}/cross-checks 查看记录。"
+                )
+            else:
+                message = (
+                    f"判定版 v{version}（触发={version_row['trigger']}）"
+                    "尚未保存整批互证核查结果。可调用 "
+                    f"POST /api/batches/{batch_id}/cross-checks "
+                    f'并指定 {{"version": {version}}} 对该版还原报告并核查，'
+                    f"或先用 GET /api/batches/{batch_id}/cross-checks 查看已核查版本。"
+                )
+            raise CrossCheckNotFound(
+                message,
+                detail={
+                    "code": "CROSS_CHECK_NOT_FOUND",
+                    "message": message,
+                    "batch_id": batch_id,
+                    "version": version,
+                    "current_version": current_version,
+                    "checked": False,
+                    "hint": (
+                        f"POST /api/batches/{batch_id}/cross-checks"
+                        + ("" if version == current_version else f' with {{"version": {version}}}')
+                    ),
+                },
+            )
+        return json.loads(row["result_json"])
+    finally:
+        conn.close()
+
+
+def get_current_cross_check(
+    batch_id: str, *, db_path: Optional[str] = None
+) -> dict[str, Any]:
+    """查现行生效版的核查结果；现行版尚未核查时抛 CrossCheckNotFound（明示）。"""
+    path = db_path or str(config.DB_PATH)
+    conn = connect(path)
+    try:
+        batch_row = _get_batch_row(conn, batch_id)
+        if batch_row is None:
+            raise NotFoundError(f"批次不存在: {batch_id}")
+        current_version = batch_row["current_version"]
+    finally:
+        conn.close()
+    return get_cross_check_for_version(batch_id, current_version, db_path=path)

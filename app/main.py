@@ -13,6 +13,13 @@ GET    /api/batches/{batch_id}/judgments        最近生效判定（可 ?versio
 GET    /api/batches/{batch_id}/judgment-versions 判定版本列表
 POST   /api/batches/{batch_id}/recompute        按当前报告重新复核
 DELETE /api/batches/{batch_id}/rounds/{round_no} 删除一轮并重算
+
+整批互证核查（leave-one-out：哪些轮的未应答数能由其他轮独立核实）
+POST   /api/batches/{batch_id}/cross-checks          发起整批核查（可指定 version）
+GET    /api/batches/{batch_id}/cross-checks          核查记录列表（含各版核查状态）
+GET    /api/batches/{batch_id}/cross-checks/current  现行生效版的核查结果（未核查则 404 明示）
+GET    /api/batches/{batch_id}/cross-checks/versions/{version}  按判定版号回查核查结果
+GET    /api/batches/{batch_id}/cross-checks/{check_id} 按核查记录 id 取整份结果
 """
 
 from __future__ import annotations
@@ -26,7 +33,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from . import __version__, config, service
-from .schemas import BatchCreate, RoundReportIn
+from .schemas import BatchCreate, CrossCheckRequest, RoundReportIn
 
 
 @asynccontextmanager
@@ -66,6 +73,11 @@ async def not_found_handler(_request, exc: service.NotFoundError):
         status_code=404,
         content={"detail": {"code": "NOT_FOUND", "message": str(exc)}},
     )
+
+
+@app.exception_handler(service.CrossCheckNotFound)
+async def cross_check_not_found_handler(_request, exc: service.CrossCheckNotFound):
+    return JSONResponse(status_code=404, content={"detail": exc.detail})
 
 
 @app.exception_handler(service.RequestValidationError)
@@ -143,6 +155,11 @@ def root():
             "GET /api/batches/{batch_id}/judgment-versions",
             "POST /api/batches/{batch_id}/recompute",
             "DELETE /api/batches/{batch_id}/rounds/{round_no}",
+            "POST /api/batches/{batch_id}/cross-checks",
+            "GET /api/batches/{batch_id}/cross-checks",
+            "GET /api/batches/{batch_id}/cross-checks/current",
+            "GET /api/batches/{batch_id}/cross-checks/versions/{version}",
+            "GET /api/batches/{batch_id}/cross-checks/{check_id}",
         ],
     }
 
@@ -220,3 +237,55 @@ def list_judgment_versions(batch_id: str):
 @app.post("/api/batches/{batch_id}/recompute", tags=["judgments"])
 def recompute(batch_id: str):
     return service.recompute_batch(batch_id)
+
+
+# --------------------------------------------------------------------------- #
+# 整批互证核查（leave-one-out）
+# --------------------------------------------------------------------------- #
+
+
+@app.post("/api/batches/{batch_id}/cross-checks", tags=["cross-checks"])
+def create_cross_check(
+    batch_id: str,
+    payload: Optional[CrossCheckRequest] = None,
+    version: Optional[int] = Query(
+        default=None,
+        ge=1,
+        description="判定版号；也可放在 JSON 请求体 {\"version\": N} 中。"
+        "省略时取核查开始时的生效版。",
+    ),
+):
+    """发起整批核查并整份保存结果。
+
+    可通过 JSON 体 ``{"version": N}`` 或查询参数 ``?version=N`` 指定判定版；
+    两者都给时以请求体为准。
+    """
+    requested = version
+    if payload is not None and payload.version is not None:
+        requested = payload.version
+    return service.create_cross_check(batch_id, requested)
+
+
+@app.get("/api/batches/{batch_id}/cross-checks", tags=["cross-checks"])
+def list_cross_checks(batch_id: str):
+    return service.list_cross_checks(batch_id)
+
+
+# 注意：/current 与 /versions/{version} 必须在 /{check_id} 之前注册，
+# 否则 "current" 会被当作 check_id 捕获。
+@app.get("/api/batches/{batch_id}/cross-checks/current", tags=["cross-checks"])
+def get_current_cross_check(batch_id: str):
+    return service.get_current_cross_check(batch_id)
+
+
+@app.get(
+    "/api/batches/{batch_id}/cross-checks/versions/{version}",
+    tags=["cross-checks"],
+)
+def get_version_cross_check(batch_id: str, version: int):
+    return service.get_cross_check_for_version(batch_id, version)
+
+
+@app.get("/api/batches/{batch_id}/cross-checks/{check_id}", tags=["cross-checks"])
+def get_cross_check(batch_id: str, check_id: str):
+    return service.get_cross_check(batch_id, check_id)
