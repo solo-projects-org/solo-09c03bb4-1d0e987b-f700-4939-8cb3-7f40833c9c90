@@ -1,0 +1,12 @@
+.git
+.gitignore
+.pydeps/
+.venv/
+venv/
+data/
+**__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.idea/
+.vscode/
